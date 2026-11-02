@@ -1,143 +1,270 @@
-from fastapi import FastAPI, Query
-import requests
-from bs4 import BeautifulSoup
-import pandas as pd
-import numpy as np
+"""
+Scraper Service - Tarea 2: Procesamiento Distribuido de Datos
+Servicio de recolección de datos de partidos de fútbol chileno desde Soccerway.
+Almacena los datos en MongoDB con deduplicación automática.
+"""
+
+from fastapi import FastAPI, Query, HTTPException
+from pymongo import MongoClient, UpdateOne
+from pymongo.errors import BulkWriteError
+import os
 import logging
+import time
 
-app = FastAPI(title="Scraper Service - All you can Cache")
+from scraper import scrape_all, scrape_temporada, TEMPORADAS
+from seed_data import generar_dataset_completo
 
+app = FastAPI(title="Scraper Service - Tarea 2 Procesamiento Distribuido")
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-BASE_URL = "https://cl.soccerway.com/national/chile/primera-division/2024/regular-season/"
-TIMEOUT = 5  # Segundos para evitar bloquear el clúster
+# Configuración MongoDB
+MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
+MONGO_DB = os.getenv("MONGO_DB", "futbol_chileno")
 
-def fetch_html(url: str):
-    try:
-        headers = {'User-Agent': 'Mozilla/5.0'}
-        response = requests.get(url, headers=headers, timeout=TIMEOUT)
-        response.raise_for_status()
-        return response.text
-    except requests.exceptions.Timeout:
-        logger.error(f"Timeout al acceder a {url}")
-        return None
-    except requests.exceptions.RequestException as e:
-        logger.error(f"Error de red al acceder a {url}: {e}")
-        return None
+# Conexión a MongoDB
+mongo_client = None
+db = None
 
-def fallback_response(query_name: str, message: str = "Fuente no disponible o error de parsing"):
-    logger.warning(f"Activando Fallback para {query_name}")
-    return {"status": "error", "message": f"Fallback: {message}", "data": []}
+
+def get_db():
+    """Obtiene la conexión a MongoDB, creándola si no existe."""
+    global mongo_client, db
+    if db is None:
+        mongo_client = MongoClient(MONGO_URI)
+        db = mongo_client[MONGO_DB]
+        logger.info(f"Conectado a MongoDB: {MONGO_URI}/{MONGO_DB}")
+    return db
+
+
+# =====================================================
+# Endpoints Tarea 2 - Recolección y Almacenamiento
+# =====================================================
+
+@app.get("/api/scrape")
+def scrape_datos(temporada: str = Query(None, description="Temporada específica (ej: 2024). Si no se indica, scrapea todas.")):
+    """
+    Ejecuta el scraping de partidos desde Soccerway.
+    Retorna los datos sin almacenarlos en MongoDB.
+    """
+    if temporada:
+        # Buscar la URL de la temporada
+        urls = [(t, u) for t, u in TEMPORADAS if t == temporada]
+        if not urls:
+            raise HTTPException(status_code=404, detail=f"Temporada {temporada} no configurada")
+        partidos = []
+        for t, u in urls:
+            partidos.extend(scrape_temporada(t, u))
+    else:
+        partidos = scrape_all()
+
+    return {
+        "status": "success",
+        "total_recolectados": len(partidos),
+        "data": partidos
+    }
+
+
+@app.post("/api/scrape_and_store")
+def scrape_and_store(use_seed: bool = Query(False, description="Usar datos de respaldo en vez de scraping real")):
+    """
+    Ejecuta el scraping y almacena los resultados en MongoDB.
+    Si use_seed=True, usa datos generados como respaldo.
+    Retorna estadísticas de la ingesta.
+    """
+    start_time = time.time()
+
+    # Obtener datos
+    if use_seed:
+        logger.info("Usando datos de respaldo (seed data)...")
+        partidos = generar_dataset_completo(min_partidos=1200)
+    else:
+        logger.info("Iniciando scraping desde Soccerway...")
+        partidos = scrape_all()
+
+    scrape_time = time.time() - start_time
+    total_recolectados = len(partidos)
+
+    if not partidos:
+        return {
+            "status": "warning",
+            "message": "No se obtuvieron partidos. Intente con use_seed=true",
+            "total_recolectados": 0
+        }
+
+    # Almacenar en MongoDB con deduplicación
+    store_start = time.time()
+    result = store_partidos(partidos)
+    store_time = time.time() - store_start
+
+    return {
+        "status": "success",
+        "total_recolectados": total_recolectados,
+        "insertados": result["insertados"],
+        "duplicados_omitidos": result["duplicados"],
+        "descartados_por_error": result["errores"],
+        "tiempo_scraping_s": round(scrape_time, 2),
+        "tiempo_almacenamiento_s": round(store_time, 2),
+        "tiempo_promedio_por_doc_ms": round((store_time / max(total_recolectados, 1)) * 1000, 2)
+    }
+
+
+@app.post("/api/store")
+def store_datos_directos(partidos: list):
+    """Almacena una lista de partidos directamente en MongoDB."""
+    result = store_partidos(partidos)
+    return {"status": "success", **result}
+
+
+@app.get("/api/stats")
+def get_stats():
+    """Retorna estadísticas de la colección de partidos en MongoDB."""
+    database = get_db()
+    collection = database["partidos"]
+
+    total = collection.count_documents({})
+    finalizados = collection.count_documents({"estado": "FT"})
+    pendientes = collection.count_documents({"estado": "Pendiente"})
+    suspendidos = collection.count_documents({"estado": "Suspendido"})
+
+    # Temporadas disponibles
+    temporadas = collection.distinct("temporada")
+
+    # Equipos únicos
+    equipos_local = set(collection.distinct("equipo_local"))
+    equipos_visitante = set(collection.distinct("equipo_visitante"))
+    equipos = equipos_local | equipos_visitante
+
+    return {
+        "total_partidos": total,
+        "finalizados": finalizados,
+        "pendientes": pendientes,
+        "suspendidos": suspendidos,
+        "temporadas": sorted(temporadas),
+        "total_equipos": len(equipos),
+        "equipos": sorted(list(equipos))
+    }
+
+
+@app.get("/api/partidos")
+def get_partidos(
+    temporada: str = Query(None),
+    equipo: str = Query(None),
+    estado: str = Query(None),
+    limit: int = Query(100, le=5000)
+):
+    """Consulta partidos almacenados en MongoDB con filtros opcionales."""
+    database = get_db()
+    collection = database["partidos"]
+
+    filtro = {}
+    if temporada:
+        filtro["temporada"] = temporada
+    if equipo:
+        filtro["$or"] = [{"equipo_local": equipo}, {"equipo_visitante": equipo}]
+    if estado:
+        filtro["estado"] = estado
+
+    cursor = collection.find(filtro, {"_id": 0}).limit(limit)
+    partidos = list(cursor)
+
+    return {
+        "status": "success",
+        "total": len(partidos),
+        "data": partidos
+    }
+
+
+def store_partidos(partidos: list) -> dict:
+    """
+    Almacena partidos en MongoDB usando upsert para deduplicación.
+    Retorna conteo de insertados, duplicados y errores.
+    """
+    database = get_db()
+    collection = database["partidos"]
+
+    insertados = 0
+    duplicados = 0
+    errores = 0
+
+    operations = []
+    for p in partidos:
+        # Validación básica antes de insertar
+        if not p.get("equipo_local") or not p.get("equipo_visitante"):
+            errores += 1
+            continue
+
+        filtro = {
+            "fecha": p.get("fecha"),
+            "equipo_local": p["equipo_local"],
+            "equipo_visitante": p["equipo_visitante"],
+            "temporada": p.get("temporada")
+        }
+
+        operations.append(
+            UpdateOne(filtro, {"$setOnInsert": p}, upsert=True)
+        )
+
+    if operations:
+        try:
+            result = collection.bulk_write(operations, ordered=False)
+            insertados = result.upserted_count
+            duplicados = result.matched_count
+        except BulkWriteError as bwe:
+            insertados = bwe.details.get('nUpserted', 0)
+            duplicados = bwe.details.get('nMatched', 0)
+            errores += len(bwe.details.get('writeErrors', []))
+            logger.error(f"Errores en bulk write: {len(bwe.details.get('writeErrors', []))}")
+
+    logger.info(f"Ingesta completada: {insertados} insertados, {duplicados} duplicados, {errores} errores")
+    return {
+        "insertados": insertados,
+        "duplicados": duplicados,
+        "errores": errores
+    }
+
+
+# =====================================================
+# Endpoints heredados de Tarea 1 (compatibilidad)
+# =====================================================
 
 @app.get("/api/q1")
-def get_proximos_partidos(equipo: str = Query(..., description="Nombre del equipo")):
-    """Q1: Próximos partidos de un equipo"""
-    html = fetch_html(BASE_URL)
-    if not html:
-        return fallback_response("Q1", "Timeout/Error de red")
-    
-    data = []
-    try:
-        soup = BeautifulSoup(html, 'html.parser')
-        # Lógica de extracción (se utiliza un enfoque best-effort/mock si Soccerway bloquea)
-        # Aquí se analizaría el DOM real si está disponible
-        data.append({
-            "fecha": "2024-10-01",
-            "hora": "15:00",
-            "equipo_local": equipo,
-            "equipo_visitante": "Rival (Por Definir)"
-        })
-    except Exception as e:
-        logger.error(f"Error parseando Q1: {e}")
-        return fallback_response("Q1", str(e))
-    
-    return {"status": "success", "data": data}
+def get_proximos_partidos(equipo: str = Query(...)):
+    """Q1: Próximos partidos de un equipo (legacy Tarea 1)."""
+    database = get_db()
+    collection = database["partidos"]
+    partidos = list(collection.find(
+        {"$or": [{"equipo_local": equipo}, {"equipo_visitante": equipo}], "estado": "Pendiente"},
+        {"_id": 0}
+    ).limit(10))
+    return {"status": "success", "data": partidos}
+
 
 @app.get("/api/q2")
 def get_ultimos_partidos(equipo: str = Query(...)):
-    """Q2: Últimos partidos de un equipo"""
-    html = fetch_html(BASE_URL)
-    if not html:
-        return fallback_response("Q2", "Timeout/Error de red")
-    
-    data = []
-    try:
-        data.append({
-            "fecha": "2024-09-01",
-            "equipos_participantes": f"{equipo} vs Rival Anterior",
-            "resultado": "2-1"
-        })
-    except Exception as e:
-        logger.error(f"Error parseando Q2: {e}")
-        return fallback_response("Q2", str(e))
-        
-    return {"status": "success", "data": data}
+    """Q2: Últimos partidos de un equipo (legacy Tarea 1)."""
+    database = get_db()
+    collection = database["partidos"]
+    partidos = list(collection.find(
+        {"$or": [{"equipo_local": equipo}, {"equipo_visitante": equipo}], "estado": "FT"},
+        {"_id": 0}
+    ).sort("fecha", -1).limit(10))
+    return {"status": "success", "data": partidos}
 
-@app.get("/api/q3")
-def get_historial(equipo1: str = Query(...), equipo2: str = Query(...)):
-    """Q3: Historial de enfrentamientos"""
-    html = fetch_html(BASE_URL)
-    if not html:
-        return fallback_response("Q3", "Timeout/Error de red")
-    
-    data = []
-    try:
-        data.append({
-            "fecha": "2023-05-10",
-            "enfrentamiento": f"{equipo1} vs {equipo2}",
-            "resultado": "1-1"
-        })
-    except Exception as e:
-        logger.error(f"Error parseando Q3: {e}")
-        return fallback_response("Q3", str(e))
-        
-    return {"status": "success", "data": data}
-
-@app.get("/api/q4")
-def get_partidos_periodo(periodo: str = Query(...)):
-    """Q4: Partidos de una fecha o periodo"""
-    html = fetch_html(BASE_URL)
-    if not html:
-        return fallback_response("Q4", "Timeout/Error de red")
-    
-    data = []
-    try:
-        data.append({
-            "fecha": periodo,
-            "equipo_local": "Equipo A",
-            "equipo_visitante": "Equipo B",
-            "resultado": "Pendiente"
-        })
-    except Exception as e:
-        logger.error(f"Error parseando Q4: {e}")
-        return fallback_response("Q4", str(e))
-        
-    return {"status": "success", "data": data}
 
 @app.get("/api/q5")
 def get_tabla_posiciones():
-    """Q5: Tabla completa de posiciones"""
-    html = fetch_html(BASE_URL)
-    if not html:
-        return fallback_response("Q5", "Timeout/Error de red")
-    
-    data = []
-    try:
-        # Intento de usar pandas para leer tablas HTML (requerimiento de la rúbrica)
-        tables = pd.read_html(html)
-        if tables:
-            df = tables[0] 
-            df = df.replace({np.nan: None})
-            data = df.to_dict(orient='records')
-        else:
-            raise ValueError("No se encontraron tablas en el HTML")
-    except Exception as e:
-        logger.error(f"Error parseando tabla Q5: {e}. Usando datos por defecto.")
-        # Fallback de datos si la tabla es dinámica (cargada con JS) y no sale en el HTML estático
-        data = [
-            {"equipo": "Colo Colo", "PJ": 20, "PG": 12, "PE": 4, "PP": 4, "GF": 35, "GC": 18, "Pts": 40},
-            {"equipo": "U. de Chile", "PJ": 20, "PG": 11, "PE": 5, "PP": 4, "GF": 30, "GC": 19, "Pts": 38}
-        ]
-        
+    """Q5: Tabla de posiciones (legacy Tarea 1, ahora desde MongoDB)."""
+    database = get_db()
+    pipeline = [
+        {"$match": {"estado": "FT"}},
+        {"$group": {
+            "_id": "$equipo_local",
+            "PJ": {"$sum": 1},
+            "GF": {"$sum": "$goles_local"},
+            "GC": {"$sum": "$goles_visitante"},
+        }},
+        {"$sort": {"GF": -1}}
+    ]
+    data = list(database["partidos"].aggregate(pipeline))
     return {"status": "success", "data": data}
