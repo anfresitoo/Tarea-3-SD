@@ -1,6 +1,45 @@
 version: '3.8'
 
 services:
+  # =====================================================
+  # TAREA 2 - Procesamiento Distribuido de Datos
+  # =====================================================
+
+  mongodb:
+    image: mongo:7
+    container_name: mongodb
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongo_data:/data/db
+      - ./mongo_init/init.js:/docker-entrypoint-initdb.d/init.js:ro
+    environment:
+      - MONGO_INITDB_DATABASE=futbol_chileno
+
+  scraper_service:
+    build: ./scraper_service
+    container_name: scraper_service
+    ports:
+      - "8001:8001"
+    depends_on:
+      - mongodb
+    environment:
+      - MONGO_URI=mongodb://mongodb:27017
+      - MONGO_DB=futbol_chileno
+
+  spark_processor:
+    build: ./spark_processor
+    container_name: spark_processor
+    depends_on:
+      - mongodb
+    environment:
+      - MONGO_URI=mongodb://mongodb:27017
+      - MONGO_DB=futbol_chileno
+
+  # =====================================================
+  # TAREA 1 - Cache Distribuido (servicios heredados)
+  # =====================================================
+
   redis:
     image: redis:latest
     container_name: redis_cache
@@ -9,6 +48,8 @@ services:
     volumes:
       - ./redis_config/redis.conf:/usr/local/etc/redis/redis.conf
     command: [ "redis-server", "/usr/local/etc/redis/redis.conf" ]
+    profiles:
+      - tarea1
 
   cache_service:
     build: ./cache_service
@@ -24,18 +65,16 @@ services:
       - REDIS_PORT=6379
       - SCRAPER_URL=http://scraper_service:8001
       - METRICS_URL=http://metrics_service:8002
-
-  scraper_service:
-    build: ./scraper_service
-    container_name: scraper_service
-    ports:
-      - "8001:8001"
+    profiles:
+      - tarea1
 
   metrics_service:
     build: ./metrics_service
     container_name: metrics_service
     ports:
       - "8002:8002"
+    profiles:
+      - tarea1
 
   traffic_generator:
     build: ./traffic_generator
@@ -44,3 +83,8 @@ services:
       - cache_service
     environment:
       - CACHE_URL=http://cache_service:8000
+    profiles:
+      - tarea1
+
+volumes:
+  mongo_data:
