@@ -4,7 +4,7 @@ Servicio de recolección de datos de partidos de fútbol chileno desde Soccerway
 Almacena los datos en MongoDB con deduplicación automática.
 """
 
-from fastapi import FastAPI, Query, HTTPException
+from fastapi import FastAPI, Query, HTTPException, Body
 from pymongo import MongoClient, UpdateOne
 from pymongo.errors import BulkWriteError
 import os
@@ -110,7 +110,7 @@ def scrape_and_store(use_seed: bool = Query(False, description="Usar datos de re
 
 
 @app.post("/api/store")
-def store_datos_directos(partidos: list):
+def store_datos_directos(partidos: list = Body(...)):
     """Almacena una lista de partidos directamente en MongoDB."""
     result = store_partidos(partidos)
     return {"status": "success", **result}
