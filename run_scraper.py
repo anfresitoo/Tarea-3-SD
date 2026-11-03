@@ -9,8 +9,14 @@ Uso:
     --url    URL del scraper service (default: http://localhost:8001)
 """
 
-import requests
 import sys
+if hasattr(sys.stdout, 'reconfigure'):
+    try:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    except Exception:
+        pass
+
+import requests
 import time
 import json
 import argparse
@@ -28,7 +34,7 @@ def main():
     use_seed = args.seed
 
     print("=" * 60)
-    print("  Tarea 2 - Recolección de Datos de Fútbol Chileno")
+    print("  Tarea 2 - Recoleccion de Datos de Futbol Chileno")
     print("=" * 60)
     print(f"  Scraper URL: {scraper_url}")
     print(f"  Modo: {'Datos de respaldo (seed)' if use_seed else 'Scraping real (Soccerway)'}")
@@ -38,14 +44,14 @@ def main():
     print("\n[1/3] Verificando servicio scraper...")
     try:
         r = requests.get(f"{scraper_url}/docs", timeout=5)
-        print(f"  ✓ Servicio disponible (status {r.status_code})")
+        print(f"  [OK] Servicio disponible (status {r.status_code})")
     except Exception as e:
-        print(f"  ✗ Servicio no disponible: {e}")
-        print("  Asegúrate de que los contenedores estén corriendo: docker-compose up -d")
+        print(f"  [ERROR] Servicio no disponible: {e}")
+        print("  Asegurate de que los contenedores esten corriendo: docker compose up -d")
         sys.exit(1)
 
     # Ejecutar scraping y almacenamiento
-    print(f"\n[2/3] Ejecutando {'generación de datos' if use_seed else 'scraping'}...")
+    print(f"\n[2/3] Ejecutando {'generacion de datos' if use_seed else 'scraping'}...")
     start = time.time()
     try:
         r = requests.post(
@@ -57,7 +63,7 @@ def main():
         result = r.json()
         elapsed = time.time() - start
 
-        print(f"  ✓ Completado en {elapsed:.1f} segundos")
+        print(f"  [OK] Completado en {elapsed:.1f} segundos")
         print(f"  Partidos recolectados:      {result.get('total_recolectados', 'N/A')}")
         print(f"  Insertados en MongoDB:       {result.get('insertados', 'N/A')}")
         print(f"  Duplicados omitidos:         {result.get('duplicados_omitidos', 'N/A')}")
@@ -66,10 +72,10 @@ def main():
         print(f"  Tiempo promedio/doc:         {result.get('tiempo_promedio_por_doc_ms', 'N/A')}ms")
 
     except requests.exceptions.Timeout:
-        print("  ✗ Timeout: el scraping tardó más de 10 minutos")
+        print("  [ERROR] Timeout: el scraping tardo mas de 10 minutos")
         sys.exit(1)
     except Exception as e:
-        print(f"  ✗ Error: {e}")
+        print(f"  [ERROR] {e}")
         sys.exit(1)
 
     # Verificar estadísticas finales
@@ -82,13 +88,13 @@ def main():
         print(f"  Pendientes:        {stats.get('pendientes', 'N/A')}")
         print(f"  Suspendidos:       {stats.get('suspendidos', 'N/A')}")
         print(f"  Temporadas:        {stats.get('temporadas', 'N/A')}")
-        print(f"  Equipos únicos:    {stats.get('total_equipos', 'N/A')}")
+        print(f"  Equipos unicos:    {stats.get('total_equipos', 'N/A')}")
 
         finalizados = stats.get('finalizados', 0)
         if finalizados >= 1000:
-            print(f"\n  ✓ Se cumple el requisito mínimo de 1.000 partidos válidos ({finalizados} finalizados)")
+            print(f"\n  [OK] Se cumple el requisito minimo de 1.000 partidos validos ({finalizados} finalizados)")
         else:
-            print(f"\n  ⚠ Solo hay {finalizados} partidos finalizados. Se requieren al menos 1.000.")
+            print(f"\n  [WARN] Solo hay {finalizados} partidos finalizados. Se requieren al menos 1.000.")
             print("    Ejecute nuevamente con --seed o ajuste las temporadas del scraper.")
 
         # Guardar estadísticas
@@ -97,10 +103,10 @@ def main():
         print("  Stats guardadas en scraping_stats.json")
 
     except Exception as e:
-        print(f"  ✗ Error obteniendo estadísticas: {e}")
+        print(f"  [ERROR] Error obteniendo estadisticas: {e}")
 
     print("\n" + "=" * 60)
-    print("  Recolección completada.")
+    print("  Recoleccion completada.")
     print("=" * 60)
 
 
