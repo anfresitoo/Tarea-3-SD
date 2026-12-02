@@ -175,6 +175,22 @@ def get_partidos(
     }
 
 
+@app.get("/api/spark_results")
+def get_spark_results():
+    """Retorna el último documento de resultados analíticos calculados por Spark en MongoDB."""
+    database = get_db()
+    doc = database["resultados_spark"].find_one({}, {"_id": 0}, sort=[("_id", -1)])
+    if not doc:
+        raise HTTPException(
+            status_code=404,
+            detail="No hay resultados de Spark almacenados en MongoDB aún."
+        )
+    return {
+        "status": "success",
+        "data": doc
+    }
+
+
 def store_partidos(partidos: list) -> dict:
     """
     Almacena partidos en MongoDB usando upsert para deduplicación.
