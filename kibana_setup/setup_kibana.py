@@ -60,6 +60,14 @@ def esperar_kibana(max_intentos: int = 40, delay: int = 3) -> None:
     raise ConnectionError(f"Kibana no respondió en {KIBANA_URL}")
 
 
+def refrescar_indices_kibana() -> None:
+    """Fuerza refresh del índice interno .kibana* en Elasticsearch para disponibilidad inmediata."""
+    try:
+        requests.post(f"{ELASTICSEARCH_URL}/.kibana*/_refresh", timeout=10)
+    except Exception as e:
+        logger.warning(f"No se pudo refrescar .kibana*: {e}")
+
+
 def configurar_ajustes_kibana() -> None:
     """
     Habilita courier:ignoreFilterIfFieldNotInIndex para que los filtros por
@@ -87,12 +95,13 @@ def crear_data_views() -> None:
         r = requests.post(url, headers=KBN_HEADERS, json=payload, timeout=15)
         r.raise_for_status()
         logger.info(f"  [OK] Data View '{dv['id']}' -> {dv['title']}")
+    refrescar_indices_kibana()
 
 
 def _col_terms(field: str, label: str, size: int = 30, order_col: str = None, direction: str = "desc") -> dict:
     params = {
         "size": size,
-        "orderBy": {"type": "column", "columnId": order_col} if order_col else {"type": "alphabetical", "fallback": True},
+        "orderBy": {"type": "column", "columnId": order_col} if order_col else {"type": "alphabetical"},
         "orderDirection": direction,
         "otherBucket": False,
         "missingBucket": False,
@@ -122,51 +131,72 @@ def _col_sum(field: str, label: str, decimals: int = 0) -> dict:
     }
 
 
-def _col_avg(field: str, label: str, decimals: int = 2) -> dict:
-    return {
-        "label": label,
+def _add_ratio_formula(
+    columns: dict,
+    helper_order: list,
+    col_id: str,
+    num_field: str,
+    den_field: str,
+    label: str,
+    scale_100: bool = False,
+    decimals: int = 2,
+) -> None:
+    """
+    Registra una columna Lens 'formula' pre-compilada con su AST 'math' nativo de Kibana 8.15
+    para calcular sum(num_field) / sum(den_field) [ * 100 ] con exactitud ponderada al 100%.
+    """
+    num_id = f"{col_id}_h_num"
+    den_id = f"{col_id}_h_den"
+    math_id = f"{col_id}_h_math"
+
+    columns[num_id] = _col_sum(num_field, f"sum({num_field})")
+    columns[den_id] = _col_sum(den_field, f"sum({den_field})")
+
+    div_ast = {
+        "type": "function",
+        "name": "divide",
+        "args": [num_id, den_id],
+    }
+    tiny_ast = (
+        {"type": "function", "name": "multiply", "args": [div_ast, 100]}
+        if scale_100
+        else div_ast
+    )
+    formula_str = (
+        f"sum({num_field}) / sum({den_field}) * 100"
+        if scale_100
+        else f"sum({num_field}) / sum({den_field})"
+    )
+
+    columns[math_id] = {
+        "label": formula_str,
         "dataType": "number",
-        "operationType": "average",
+        "operationType": "math",
         "isBucketed": False,
         "scale": "ratio",
-        "sourceField": field,
-        "params": {
-            "format": {"id": "number", "params": {"decimals": decimals}}
-        },
+        "params": {"tinymathAst": tiny_ast},
+        "references": [num_id, den_id],
     }
-
-
-def _col_last_value(field: str, label: str, data_type: str = "string") -> dict:
-    return {
+    columns[col_id] = {
         "label": label,
-        "dataType": data_type,
-        "operationType": "last_value",
+        "dataType": "number",
+        "operationType": "formula",
         "isBucketed": False,
-        "scale": "ordinal",
-        "sourceField": field,
-        "params": {"sortField": "total_goles"},
+        "scale": "ratio",
+        "params": {
+            "formula": formula_str,
+            "isFormulaBroken": False,
+            "format": {"id": "number", "params": {"decimals": decimals}},
+        },
+        "references": [math_id],
     }
+    helper_order.extend([num_id, den_id, math_id, col_id])
 
 
-def _lens_obj(obj_id: str, title: str, dv_id: str, vis_type: str, columns: dict, column_order: list, layers: list, viz_extra: dict = None) -> dict:
-    """Construye un Saved Object de tipo 'lens' compatible con Kibana 8.15."""
-    viz_obj = {
-        "preferredSeriesType": vis_type if vis_type in ("bar_stacked", "bar_horizontal_stacked", "bar", "bar_horizontal", "line", "pie", "donut") else None,
-        "layers": layers,
-    }
-    if viz_extra:
-        viz_obj.update(viz_extra)
-    # Limpiar None
-    viz_obj = {k: v for k, v in viz_obj.items() if v is not None}
-
-    actual_vis_type = vis_type
-    if vis_type in ("bar_stacked", "bar_horizontal_stacked", "bar", "bar_horizontal", "line"):
-        actual_vis_type = "lnsXY"
-    elif vis_type in ("pie", "donut"):
-        actual_vis_type = "lnsPie"
-
+def _lens_base_object(obj_id: str, title: str, dv_id: str, vis_type_id: str, columns: dict, column_order: list, visualization_state: dict) -> dict:
+    """Empaqueta un Saved Object de tipo 'lens' con su estado y referencias en Kibana 8.15."""
     state = {
-        "visualization": viz_obj,
+        "visualization": visualization_state,
         "query": {"query": "", "language": "kuery"},
         "filters": [],
         "datasourceStates": {
@@ -186,13 +216,12 @@ def _lens_obj(obj_id: str, title: str, dv_id: str, vis_type: str, columns: dict,
         "internalReferences": [],
         "adHocDataViews": {},
     }
-
     return {
         "type": "lens",
         "id": obj_id,
         "attributes": {
             "title": title,
-            "visualizationType": actual_vis_type,
+            "visualizationType": vis_type_id,
             "state": state,
         },
         "references": [
@@ -203,6 +232,78 @@ def _lens_obj(obj_id: str, title: str, dv_id: str, vis_type: str, columns: dict,
             }
         ],
     }
+
+
+def _lens_xy(obj_id: str, title: str, dv_id: str, series_type: str, columns: dict, column_order: list, x_accessor: str, accessors: list, show_legend: bool = True, legend_pos: str = "right") -> dict:
+    """Construye un gráfico lnsXY válido en Kibana 8.15 (siempre incluye legend y valueLabels)."""
+    viz_state = {
+        "preferredSeriesType": series_type,
+        "legend": {"isVisible": show_legend, "position": legend_pos},
+        "valueLabels": "hide",
+        "axisTitlesVisibilitySettings": {"x": True, "yLeft": True, "yRight": True},
+        "tickLabelsVisibilitySettings": {"x": True, "yLeft": True, "yRight": True},
+        "gridlinesVisibilitySettings": {"x": False, "yLeft": True, "yRight": True},
+        "layers": [
+            {
+                "layerId": "layer1",
+                "layerType": "data",
+                "seriesType": series_type,
+                "xAccessor": x_accessor,
+                "accessors": accessors,
+            }
+        ],
+    }
+    return _lens_base_object(obj_id, title, dv_id, "lnsXY", columns, column_order, viz_state)
+
+
+def _lens_datatable(obj_id: str, title: str, dv_id: str, columns: dict, column_order: list, sort_col: str, sort_dir: str = "desc", visible_cols: list = None) -> dict:
+    """
+    Construye una tabla lnsDatatable válida en Kibana 8.15.
+    En lnsDatatable, layerId/layerType/columns van en la raíz de state.visualization (sin arreglo layers).
+    """
+    shown = visible_cols if visible_cols is not None else column_order
+    viz_state = {
+        "layerId": "layer1",
+        "layerType": "data",
+        "columns": [{"columnId": cid, "isTransposed": False} for cid in shown],
+        "sorting": {"columnId": sort_col, "direction": sort_dir},
+    }
+    return _lens_base_object(obj_id, title, dv_id, "lnsDatatable", columns, column_order, viz_state)
+
+
+def _lens_pie(obj_id: str, title: str, dv_id: str, columns: dict, column_order: list, group_col: str, metric_col: str, shape: str = "donut") -> dict:
+    """Construye un gráfico circular/anillo lnsPie válido en Kibana 8.15."""
+    viz_state = {
+        "shape": shape,
+        "layers": [
+            {
+                "layerId": "layer1",
+                "layerType": "data",
+                "primaryGroups": [group_col],
+                "metrics": [metric_col],
+                "numberDisplay": "percent",
+                "categoryDisplay": "default",
+                "legendDisplay": "default",
+                "nestedLegend": False,
+            }
+        ],
+    }
+    return _lens_base_object(obj_id, title, dv_id, "lnsPie", columns, column_order, viz_state)
+
+
+def _lens_metric(obj_id: str, title: str, dv_id: str, columns: dict, column_order: list, metric_col: str, secondary_col: str = None) -> dict:
+    """
+    Construye un indicador KPI lnsMetric válido en Kibana 8.15.
+    En lnsMetric, layerId/layerType/metricAccessor van en la raíz de state.visualization (sin arreglo layers).
+    """
+    viz_state = {
+        "layerId": "layer1",
+        "layerType": "data",
+        "metricAccessor": metric_col,
+    }
+    if secondary_col:
+        viz_state["secondaryMetricAccessor"] = secondary_col
+    return _lens_base_object(obj_id, title, dv_id, "lnsMetric", columns, column_order, viz_state)
 
 
 def construir_visualizaciones() -> list:
@@ -218,46 +319,29 @@ def construir_visualizaciones() -> list:
         "c_e": _col_sum("empates", "Empates"),
         "c_d": _col_sum("derrotas", "Derrotas"),
     }
-    objs.append(_lens_obj(
+    q1_order = ["c_eq", "c_pj", "c_v", "c_e", "c_d"]
+
+    objs.append(_lens_xy(
         "vis-q1-barras",
         "Q1 - Victorias, Empates y Derrotas por Equipo",
         "dv-q1",
         "bar_horizontal_stacked",
         q1_cols,
-        ["c_eq", "c_pj", "c_v", "c_e", "c_d"],
-        [{
-            "layerId": "layer1",
-            "layerType": "data",
-            "seriesType": "bar_horizontal_stacked",
-            "xAccessor": "c_eq",
-            "accessors": ["c_v", "c_e", "c_d"],
-        }],
-        {
-            "legend": {"isVisible": True, "position": "right"},
-            "valueLabels": "hide",
-            "axisTitlesVisibilitySettings": {"x": True, "y": True},
-        },
+        q1_order,
+        x_accessor="c_eq",
+        accessors=["c_v", "c_e", "c_d"],
+        show_legend=True,
+        legend_pos="right",
     ))
 
-    objs.append(_lens_obj(
+    objs.append(_lens_datatable(
         "vis-q1-tabla",
         "Q1 - Tabla de Estadisticas por Equipo (PJ, V, E, D)",
         "dv-q1",
-        "lnsDatatable",
         q1_cols,
-        ["c_eq", "c_pj", "c_v", "c_e", "c_d"],
-        [{
-            "layerId": "layer1",
-            "layerType": "data",
-            "columns": [
-                {"columnId": "c_eq", "isTransposed": False},
-                {"columnId": "c_pj", "isTransposed": False},
-                {"columnId": "c_v", "isTransposed": False},
-                {"columnId": "c_e", "isTransposed": False},
-                {"columnId": "c_d", "isTransposed": False},
-            ],
-        }],
-        {"sorting": {"columnId": "c_pj", "direction": "desc"}},
+        q1_order,
+        sort_col="c_pj",
+        sort_dir="desc",
     ))
 
     # =========================================================
@@ -269,41 +353,29 @@ def construir_visualizaciones() -> list:
         "c_gc": _col_sum("GC", "Goles en Contra (GC)"),
         "c_dif": _col_sum("diferencia", "Diferencia de Goles"),
     }
-    objs.append(_lens_obj(
+    q2_order = ["c_eq", "c_gf", "c_gc", "c_dif"]
+
+    objs.append(_lens_xy(
         "vis-q2-barras",
         "Q2 - Goles a Favor vs Goles en Contra por Equipo",
         "dv-q2",
         "bar",
         q2_cols,
-        ["c_eq", "c_gf", "c_gc", "c_dif"],
-        [{
-            "layerId": "layer1",
-            "layerType": "data",
-            "seriesType": "bar",
-            "xAccessor": "c_eq",
-            "accessors": ["c_gf", "c_gc"],
-        }],
-        {"legend": {"isVisible": True, "position": "top"}},
+        q2_order,
+        x_accessor="c_eq",
+        accessors=["c_gf", "c_gc"],
+        show_legend=True,
+        legend_pos="top",
     ))
 
-    objs.append(_lens_obj(
+    objs.append(_lens_datatable(
         "vis-q2-tabla",
         "Q2 - Tabla de Goles y Diferencia por Equipo",
         "dv-q2",
-        "lnsDatatable",
         q2_cols,
-        ["c_eq", "c_gf", "c_gc", "c_dif"],
-        [{
-            "layerId": "layer1",
-            "layerType": "data",
-            "columns": [
-                {"columnId": "c_eq", "isTransposed": False},
-                {"columnId": "c_gf", "isTransposed": False},
-                {"columnId": "c_gc", "isTransposed": False},
-                {"columnId": "c_dif", "isTransposed": False},
-            ],
-        }],
-        {"sorting": {"columnId": "c_dif", "direction": "desc"}},
+        q2_order,
+        sort_col="c_dif",
+        sort_dir="desc",
     ))
 
     # =========================================================
@@ -314,46 +386,34 @@ def construir_visualizaciones() -> list:
         "c_pts": _col_sum("puntos_acumulados", "Puntos Acumulados"),
         "c_pj": _col_sum("PJ", "PJ"),
         "c_vic": _col_sum("victorias", "Victorias"),
-        "c_pct_v": _col_avg("porcentaje_victorias", "% Victorias", decimals=2),
-        "c_prom": _col_avg("promedio_puntos_por_partido", "Prom. Pts/Partido", decimals=2),
     }
-    objs.append(_lens_obj(
+    q3_order = ["c_eq", "c_pts", "c_pj", "c_vic"]
+    _add_ratio_formula(q3_cols, q3_order, "c_pct_v", "victorias", "PJ", "% Victorias", scale_100=True, decimals=2)
+    _add_ratio_formula(q3_cols, q3_order, "c_prom", "puntos_acumulados", "PJ", "Prom. Pts/Partido", scale_100=False, decimals=2)
+    q3_visible = ["c_eq", "c_pts", "c_pj", "c_vic", "c_pct_v", "c_prom"]
+
+    objs.append(_lens_xy(
         "vis-q3-barras",
         "Q3 - Puntos Acumulados por Equipo",
         "dv-q3",
         "bar_horizontal",
         q3_cols,
-        ["c_eq", "c_pts", "c_pj", "c_vic", "c_pct_v", "c_prom"],
-        [{
-            "layerId": "layer1",
-            "layerType": "data",
-            "seriesType": "bar_horizontal",
-            "xAccessor": "c_eq",
-            "accessors": ["c_pts"],
-        }],
-        {"legend": {"isVisible": False, "position": "right"}},
+        q3_order,
+        x_accessor="c_eq",
+        accessors=["c_pts"],
+        show_legend=False,
+        legend_pos="right",
     ))
 
-    objs.append(_lens_obj(
+    objs.append(_lens_datatable(
         "vis-q3-tabla",
         "Q3 - Tabla de Puntos y Rendimiento",
         "dv-q3",
-        "lnsDatatable",
         q3_cols,
-        ["c_eq", "c_pts", "c_pj", "c_vic", "c_pct_v", "c_prom"],
-        [{
-            "layerId": "layer1",
-            "layerType": "data",
-            "columns": [
-                {"columnId": "c_eq", "isTransposed": False},
-                {"columnId": "c_pts", "isTransposed": False},
-                {"columnId": "c_pj", "isTransposed": False},
-                {"columnId": "c_vic", "isTransposed": False},
-                {"columnId": "c_pct_v", "isTransposed": False},
-                {"columnId": "c_prom", "isTransposed": False},
-            ],
-        }],
-        {"sorting": {"columnId": "c_pts", "direction": "desc"}},
+        q3_order,
+        sort_col="c_pts",
+        sort_dir="desc",
+        visible_cols=q3_visible,
     ))
 
     # =========================================================
@@ -363,111 +423,91 @@ def construir_visualizaciones() -> list:
         "c_tipo": _col_terms("tipo_resultado", "Resultado", size=10, order_col="c_cnt", direction="desc"),
         "c_cnt": _col_sum("partidos", "Partidos"),
     }
-    objs.append(_lens_obj(
+    objs.append(_lens_pie(
         "vis-q4-donut",
         "Q4 - Distribucion de Resultados (Local / Visitante / Empate)",
         "dv-q4",
-        "donut",
         q4_cols,
         ["c_tipo", "c_cnt"],
-        [{
-            "layerId": "layer1",
-            "layerType": "data",
-            "shape": "donut",
-            "primaryGroups": ["c_tipo"],
-            "metrics": ["c_cnt"],
-            "numberDisplay": "percent",
-            "categoryDisplay": "default",
-            "legendDisplay": "default",
-            "nestedLegend": False,
-        }],
-        {"shape": "donut"},
+        group_col="c_tipo",
+        metric_col="c_cnt",
+        shape="donut",
     ))
 
     # =========================================================
     # Q5: Promedio de goles por partido (KPI + Barras por temporada)
     # =========================================================
     q5_kpi_cols = {
-        "c_prom_g": _col_avg("promedio_goles_por_partido", "Promedio de Goles / Partido", decimals=2),
         "c_tot_g": _col_sum("total_goles", "Total Goles Anotados"),
         "c_tot_p": _col_sum("partidos", "Partidos Analizados"),
     }
-    objs.append(_lens_obj(
+    q5_kpi_order = ["c_tot_g", "c_tot_p"]
+    _add_ratio_formula(q5_kpi_cols, q5_kpi_order, "c_prom_g", "total_goles", "partidos", "Promedio de Goles / Partido", scale_100=False, decimals=2)
+
+    objs.append(_lens_metric(
         "vis-q5-kpi",
         "Q5 - Promedio de Goles por Partido",
         "dv-q5",
-        "lnsMetric",
         q5_kpi_cols,
-        ["c_prom_g", "c_tot_g", "c_tot_p"],
-        [{
-            "layerId": "layer1",
-            "layerType": "data",
-            "metricAccessor": "c_prom_g",
-            "secondaryMetricAccessor": "c_tot_g",
-        }],
+        q5_kpi_order,
+        metric_col="c_prom_g",
+        secondary_col="c_tot_g",
     ))
 
     q5_temp_cols = {
-        "c_temp": _col_terms("temporada", "Temporada", size=20, direction="asc"),
-        "c_prom_g": _col_avg("promedio_goles_por_partido", "Promedio Goles / Partido", decimals=2),
+        "c_temp": _col_terms("temporada", "Temporada", size=20, order_col=None, direction="asc"),
     }
-    objs.append(_lens_obj(
+    q5_temp_order = ["c_temp"]
+    _add_ratio_formula(q5_temp_cols, q5_temp_order, "c_prom_g", "total_goles", "partidos", "Promedio Goles / Partido", scale_100=False, decimals=2)
+
+    objs.append(_lens_xy(
         "vis-q5-temporada",
         "Q5 - Promedio de Goles por Temporada",
         "dv-q5",
         "bar",
         q5_temp_cols,
-        ["c_temp", "c_prom_g"],
-        [{
-            "layerId": "layer1",
-            "layerType": "data",
-            "seriesType": "bar",
-            "xAccessor": "c_temp",
-            "accessors": ["c_prom_g"],
-        }],
+        q5_temp_order,
+        x_accessor="c_temp",
+        accessors=["c_prom_g"],
+        show_legend=False,
+        legend_pos="right",
     ))
 
     # =========================================================
     # Q6: Partidos por período (Mes y Temporada)
     # =========================================================
     q6_mes_cols = {
-        "c_mes": _col_terms("periodo_mes", "Periodo (Mes)", size=120, direction="asc"),
+        "c_mes": _col_terms("periodo_mes", "Periodo (Mes)", size=120, order_col=None, direction="asc"),
         "c_part": _col_sum("partidos", "Partidos Disputados"),
     }
-    objs.append(_lens_obj(
+    objs.append(_lens_xy(
         "vis-q6-linea-mes",
         "Q6 - Partidos Disputados por Mes",
         "dv-q6",
         "bar",
         q6_mes_cols,
         ["c_mes", "c_part"],
-        [{
-            "layerId": "layer1",
-            "layerType": "data",
-            "seriesType": "bar",
-            "xAccessor": "c_mes",
-            "accessors": ["c_part"],
-        }],
+        x_accessor="c_mes",
+        accessors=["c_part"],
+        show_legend=False,
+        legend_pos="right",
     ))
 
     q6_temp_cols = {
-        "c_temp": _col_terms("temporada", "Temporada", size=20, direction="asc"),
+        "c_temp": _col_terms("temporada", "Temporada", size=20, order_col=None, direction="asc"),
         "c_part": _col_sum("partidos", "Partidos Disputados"),
     }
-    objs.append(_lens_obj(
+    objs.append(_lens_xy(
         "vis-q6-temporada",
         "Q6 - Partidos Disputados por Temporada",
         "dv-q6",
         "bar",
         q6_temp_cols,
         ["c_temp", "c_part"],
-        [{
-            "layerId": "layer1",
-            "layerType": "data",
-            "seriesType": "bar",
-            "xAccessor": "c_temp",
-            "accessors": ["c_part"],
-        }],
+        x_accessor="c_temp",
+        accessors=["c_part"],
+        show_legend=False,
+        legend_pos="right",
     ))
 
     # =========================================================
@@ -477,21 +517,17 @@ def construir_visualizaciones() -> list:
         "c_eq": _col_terms("equipo", "Equipo", size=30, order_col="c_gf", direction="desc"),
         "c_gf": _col_sum("goles_a_favor", "Goles Anotados (GF)"),
     }
-    objs.append(_lens_obj(
+    objs.append(_lens_xy(
         "vis-q7-ranking",
         "Q7 - Ranking Ofensivo por Equipo (Goles Anotados)",
         "dv-q7",
         "bar_horizontal",
         q7_cols,
         ["c_eq", "c_gf"],
-        [{
-            "layerId": "layer1",
-            "layerType": "data",
-            "seriesType": "bar_horizontal",
-            "xAccessor": "c_eq",
-            "accessors": ["c_gf"],
-        }],
-        {"legend": {"isVisible": False, "position": "right"}},
+        x_accessor="c_eq",
+        accessors=["c_gf"],
+        show_legend=False,
+        legend_pos="right",
     ))
 
     # =========================================================
@@ -503,31 +539,23 @@ def construir_visualizaciones() -> list:
         "c_gv": _col_sum("goles_visitante", "Goles Visita"),
         "c_tot": _col_sum("total_goles", "Total Goles"),
     }
-    objs.append(_lens_obj(
+    q8_order = ["c_partido", "c_gl", "c_gv", "c_tot"]
+
+    objs.append(_lens_datatable(
         "vis-q8-tabla",
         "Q8 - Partidos con Mayor Cantidad de Goles",
         "dv-q8",
-        "lnsDatatable",
         q8_cols,
-        ["c_partido", "c_gl", "c_gv", "c_tot"],
-        [{
-            "layerId": "layer1",
-            "layerType": "data",
-            "columns": [
-                {"columnId": "c_partido", "isTransposed": False},
-                {"columnId": "c_gl", "isTransposed": False},
-                {"columnId": "c_gv", "isTransposed": False},
-                {"columnId": "c_tot", "isTransposed": False},
-            ],
-        }],
-        {"sorting": {"columnId": "c_tot", "direction": "desc"}},
+        q8_order,
+        sort_col="c_tot",
+        sort_dir="desc",
     ))
 
     return objs
 
 
 def _control_panel(ctrl_id: str, dv_id: str, field_name: str, title: str, order: int, width: str = "medium") -> tuple:
-    """Genera la configuración de un control desplegable nativo en Dashboards de Kibana 8.x."""
+    """Genera la configuración nativa de un control desplegable en Dashboards de Kibana 8.15."""
     panel = {
         "order": order,
         "width": width,
@@ -535,11 +563,11 @@ def _control_panel(ctrl_id: str, dv_id: str, field_name: str, title: str, order:
         "type": "optionsListControl",
         "explicitInput": {
             "id": ctrl_id,
-            "dataViewId": dv_id,
             "fieldName": field_name,
             "title": title,
             "searchTechnique": "prefix",
             "singleSelect": False,
+            "selectedOptions": [],
         },
     }
     ref = {
@@ -589,9 +617,15 @@ def _dashboard_obj(dash_id: str, title: str, description: str, vis_specs: list, 
             "description": description,
             "hits": 0,
             "panelsJSON": json.dumps(panels),
-            "optionsJSON": json.dumps({"useMargins": True, "syncColors": False, "syncCursor": True, "syncTooltips": False, "hidePanelTitles": False}),
+            "optionsJSON": json.dumps({
+                "useMargins": True,
+                "syncColors": False,
+                "syncCursor": True,
+                "syncTooltips": False,
+                "hidePanelTitles": False,
+            }),
             "controlGroupInput": {
-                "chainingSystem": "HIERARCHY",
+                "chainingSystem": "NONE",
                 "controlStyle": "oneLine",
                 "ignoreParentSettingsJSON": json.dumps({
                     "ignoreFilters": False,
@@ -640,9 +674,9 @@ def construir_dashboards() -> list:
         "Dashboard 2 - Resultados, Promedio de Goles, Periodos y Goleadas (Q4, Q5, Q6, Q8)",
         "Distribucion de resultados, promedio global, partidos por periodo y top goleadas.",
         vis_specs=[
-            ("vis-q4-donut", 0, 0, 24, 14),
-            ("vis-q5-kpi", 24, 0, 12, 14),
-            ("vis-q5-temporada", 36, 0, 12, 14),
+            ("vis-q4-donut", 0, 0, 20, 14),
+            ("vis-q5-kpi", 20, 0, 12, 14),
+            ("vis-q5-temporada", 32, 0, 16, 14),
             ("vis-q6-linea-mes", 0, 14, 30, 15),
             ("vis-q6-temporada", 30, 14, 18, 15),
             ("vis-q8-tabla", 0, 29, 48, 18),
@@ -696,6 +730,7 @@ def importar_saved_objects(objetos: list) -> None:
             logger.error(f"Error en objeto {err.get('type')}:{err.get('id')} -> {err.get('error')}")
         raise RuntimeError(f"Se produjeron {len(errores)} errores creando saved objects en Kibana.")
 
+    refrescar_indices_kibana()
     logger.info(f"[OK] {len(saved)} objetos (visualizaciones y dashboards) creados/actualizados en Kibana.")
 
 
