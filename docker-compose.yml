@@ -1,8 +1,6 @@
-version: '3.8'
-
 services:
   # =====================================================
-  # TAREA 2 - Procesamiento Distribuido de Datos
+  # TAREA 2 y 3 - Procesamiento e Indexación Distribuida
   # =====================================================
 
   mongodb:
@@ -15,6 +13,12 @@ services:
       - ./mongo_init/init.js:/docker-entrypoint-initdb.d/init.js:ro
     environment:
       - MONGO_INITDB_DATABASE=futbol_chileno
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'db.adminCommand(\"ping\")' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
 
   scraper_service:
     build: ./scraper_service
@@ -22,19 +26,77 @@ services:
     ports:
       - "8001:8001"
     depends_on:
-      - mongodb
+      mongodb:
+        condition: service_healthy
     environment:
       - MONGO_URI=mongodb://mongodb:27017
       - MONGO_DB=futbol_chileno
+
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.security.enrollment.enabled=false
+      - xpack.ml.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - "9200:9200"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18
+      start_period: 25s
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.15.0
+    container_name: kibana
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+      - SERVER_NAME=kibana
+      - TELEMETRY_ENABLED=false
+    ports:
+      - "5601:5601"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:5601/api/status | grep -q '\"level\":\"available\"' || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 24
+      start_period: 35s
 
   spark_processor:
     build: ./spark_processor
     container_name: spark_processor
     depends_on:
-      - mongodb
+      mongodb:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
     environment:
       - MONGO_URI=mongodb://mongodb:27017
       - MONGO_DB=futbol_chileno
+      - ELASTICSEARCH_URL=http://elasticsearch:9200
+      - INDEX_TO_ELASTICSEARCH=true
+      - RUN_EXPERIMENTS=false
+
+  kibana_setup:
+    build: ./kibana_setup
+    container_name: kibana_setup
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+      kibana:
+        condition: service_healthy
+    environment:
+      - KIBANA_URL=http://kibana:5601
+      - ELASTICSEARCH_URL=http://elasticsearch:9200
 
   # =====================================================
   # TAREA 1 - Cache Distribuido (servicios heredados)
@@ -88,3 +150,4 @@ services:
 
 volumes:
   mongo_data:
+  es_data:

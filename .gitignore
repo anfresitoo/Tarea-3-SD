@@ -5,5 +5,10 @@ venv/
 .DS_Store
 *.csv
 mongo_data/
+es_data/
 .idea/
 *.log
+scraping_stats.json
+resultados_experimentos.json
+es_indexing_stats.json
+results.json
