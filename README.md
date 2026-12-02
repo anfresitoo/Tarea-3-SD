@@ -1,10 +1,10 @@
-# Tarea 3 - Visualización Distribuida de Datos: Fútbol Chileno (Spark + Elasticsearch + Kibana)
+# Plataforma Distribuida de Análisis y Visualización del Fútbol Chileno
 
-Este proyecto extiende la arquitectura distribuida desarrollada en la **Tarea 1** (Scraping + Caché Redis) y la **Tarea 2** (MongoDB + Apache Spark RDD) incorporando una capa de **indexación distribuida en Elasticsearch 8.15** y **dashboards interactivos en Kibana 8.15** para explorar, filtrar y validar las ocho consultas analíticas del fútbol profesional chileno.
+Plataforma modular contenerizada para la recolección, almacenamiento persistente, procesamiento distribuido por lotes (*batch processing*), indexación analítica y visualización interactiva de estadísticas históricas de la Primera División del fútbol profesional chileno, utilizando **FastAPI**, **MongoDB**, **Apache Spark (PySpark RDD)**, **Elasticsearch 8.15** y **Kibana 8.15**.
 
 ---
 
-## 🏗️ Arquitectura del Sistema (Tarea 3)
+## 🏗️ Arquitectura del Sistema
 
 ```text
 ┌──────────────────┐     ┌─────────────────────────┐     ┌────────────────────────────────┐
@@ -17,9 +17,9 @@ Este proyecto extiende la arquitectura distribuida desarrollada en la **Tarea 1*
                                                                          ▼
 ┌──────────────────┐     ┌─────────────────────────┐     ┌────────────────────────────────┐
 │   Kibana 8.15    │◀────│   Elasticsearch 8.15    │◀────│        spark_processor         │
-│  (Puerto 5601)   │     │      (Puerto 9200)      │Bulk │  1. Limpieza RDD (Tarea 2)     │
-│                  │     │  8 Índices (futbol_q*)  │_id  │  2. 8 Consultas Globales       │
-│ - Data Views     │     │  Mappings Explícitos    │     │  3. Salidas con Dimensiones    │
+│  (Puerto 5601)   │     │      (Puerto 9200)      │Bulk │  1. Limpieza Distribuida RDD   │
+│                  │     │  8 Índices (futbol_q*)  │_id  │  2. Modelado de Contribuciones │
+│ - Data Views     │     │  Mappings Explícitos    │     │  3. 8 Consultas Analíticas     │
 │ - 3 Dashboards   │     └─────────────────────────┘     │  4. Indexación Distribuida     │
 │ - Filtros        │                                     └────────────────────────────────┘
 └────────▲─────────┘
@@ -29,132 +29,116 @@ Este proyecto extiende la arquitectura distribuida desarrollada en la **Tarea 1*
 └──────────────────┘
 ```
 
-### Principios de Continuidad y Separación de Responsabilidades
-- **Datos crudos intactos en MongoDB:** La colección `partidos` permanece separada e inalterada respecto de las colecciones de resultados (`resultados_spark`, `resultados_indexacion_es`) y de la capa de indexación en Elasticsearch.
-- **Reutilización total del pipeline Spark RDD:** Se conservan intactos [`spark_processor/cleaning.py`](file:///c:/Users/andre/tarea-1-cache-distribuido/spark_processor/cleaning.py) y [`spark_processor/queries.py`](file:///c:/Users/andre/tarea-1-cache-distribuido/spark_processor/queries.py). La preparación dimensional hacia Elasticsearch vive en [`spark_processor/es_queries.py`](file:///c:/Users/andre/tarea-1-cache-distribuido/spark_processor/es_queries.py) y la escritura masiva en [`spark_processor/es_indexer.py`](file:///c:/Users/andre/tarea-1-cache-distribuido/spark_processor/es_indexer.py).
-- **Alcance de Tarea 3:** Por defecto `RUN_EXPERIMENTS=false` evita repetir los experimentos de escalamiento de la Tarea 2, aunque se mantienen disponibles activando `RUN_EXPERIMENTS=true`.
+### Componentes Principales
+1. **`scraper_service` (FastAPI)**: Recolecta encuentros históricos desde Soccerway (con soporte de datos sintéticos realistas de respaldo mediante `seed_data.py`) e inserta en lote en MongoDB con deduplicación automática (`bulk_write` + `upsert`).
+2. **`mongodb` (MongoDB 7)**: Almacenamiento persistente primario. Separa estrictamente la colección de registros originales (`partidos`, protegida por índice único compuesto) de las colecciones de salidas analíticas (`resultados_spark`, `resultados_indexacion_es`).
+3. **`spark_processor` (PySpark 3.5 + OpenJDK 21)**: Ejecuta limpieza, normalización de nombres de clubes, deduplicación distribuida y modelado de contribuciones por equipo mediante primitivas RDD (`filter`, `map`, `flatMap`, `reduceByKey`, `sortBy`), calculando 8 consultas analíticas y transfiriéndolas a Elasticsearch.
+4. **`elasticsearch` (Elasticsearch 8.15)**: Almacena los resultados analíticos en 8 índices especializados con *mappings* explícitos y control de duplicados mediante identificadores deterministas (`_id`).
+5. **`kibana` + `kibana_setup` (Kibana 8.15)**: Aprovisiona automáticamente vía API REST las *Data Views*, 13 visualizaciones *Lens* y 3 *Dashboards* interactivos con filtros dinámicos.
 
 ---
 
-## 🗂️ Índices en Elasticsearch y Control de Duplicados
+## 🔍 Consultas Analíticas e Índices en Elasticsearch
 
-Para habilitar filtros interactivos en Kibana (`temporada`, `equipo`, `competicion`, `anio`, `periodo_mes`) manteniendo **consistencia matemática del 100%** con los resultados originales de Spark, las 8 consultas se indexan con granularidad dimensional y un **`_id` determinista** en cada documento. Ante re-ejecuciones del proceso, Elasticsearch actualiza (`updated`) los mismos documentos vía `_bulk` sin generar registros duplicados.
+El motor de procesamiento calcula ocho análisis estadísticos y los indexa con granularidad dimensional (`equipo`, `temporada`, `competicion`, `anio`, `periodo_mes`) para permitir filtrado dinámico en Kibana sin alterar los totales globales. Cada documento utiliza un **`_id` determinista**, de modo que ejecuciones sucesivas actualizan (`updated`) los registros vía `_bulk` sin producir duplicados.
 
-| Índice Elasticsearch | Consulta | Granularidad | Dimensiones de Filtro | Campos Métricos | `_id` Determinista |
+| Índice Elasticsearch | Análisis | Granularidad | Dimensiones de Filtro | Campos Métricos | `_id` Determinista |
 |---|---|---|---|---|---|
-| `futbol_q1_estadisticas` | **Q1** | `(equipo, temporada, competicion)` | `equipo`, `temporada`, `competicion` | `PJ`, `victorias`, `empates`, `derrotas` | `q1_{temp}_{comp}_{equipo}` |
-| `futbol_q2_goles` | **Q2** | `(equipo, temporada, competicion)` | `equipo`, `temporada`, `competicion` | `GF`, `GC`, `diferencia` | `q2_{temp}_{comp}_{equipo}` |
-| `futbol_q3_rendimiento` | **Q3** | `(equipo, temporada, competicion)` | `equipo`, `temporada`, `competicion` | `puntos_acumulados`, `PJ`, `victorias`, `porcentaje_victorias`, `promedio_puntos_por_partido` | `q3_{temp}_{comp}_{equipo}` |
-| `futbol_q4_distribucion` | **Q4** | `(temporada, competicion, tipo_resultado)` | `temporada`, `competicion`, `tipo_resultado` | `partidos`, `total_temporada`, `porcentaje_temporada` | `q4_{temp}_{comp}_{tipo}` |
-| `futbol_q5_promedio_goles` | **Q5** | `(temporada, competicion)` | `temporada`, `competicion` | `total_goles`, `partidos`, `promedio_goles_por_partido` | `q5_{temp}_{comp}` |
-| `futbol_q6_partidos_periodo` | **Q6** | `(periodo_mes, anio, temporada, competicion)` | `temporada`, `anio`, `periodo_mes`, `competicion` | `partidos`, `fecha_periodo` | `q6_{temp}_{comp}_{periodo}` |
-| `futbol_q7_ofensivo` | **Q7** | `(equipo, temporada, competicion)` | `equipo`, `temporada`, `competicion` | `goles_a_favor`, `PJ`, `promedio_goles_equipo`, `posicion_temporada` | `q7_{temp}_{comp}_{equipo}` |
-| `futbol_q8_mas_goles` | **Q8** | Partido finalizado | `temporada`, `anio`, `equipo` (`[local, visita]`), `competicion` | `partido_resumen`, `equipo_local`, `equipo_visitante`, `goles_local`, `goles_visitante`, `total_goles`, `marcador`, `es_top20_global` | `q8_{temp}_{fecha}_{local}_vs_{visita}` |
+| `futbol_q1_estadisticas` | **Q1 — Estadísticas por equipo** | `(equipo, temporada, competicion)` | `equipo`, `temporada`, `competicion` | `PJ`, `victorias`, `empates`, `derrotas` | `q1_{temp}_{comp}_{equipo}` |
+| `futbol_q2_goles` | **Q2 — Goles por equipo** | `(equipo, temporada, competicion)` | `equipo`, `temporada`, `competicion` | `GF`, `GC`, `diferencia` | `q2_{temp}_{comp}_{equipo}` |
+| `futbol_q3_rendimiento` | **Q3 — Puntos y rendimiento** | `(equipo, temporada, competicion)` | `equipo`, `temporada`, `competicion` | `puntos_acumulados`, `PJ`, `victorias`, `porcentaje_victorias`, `promedio_puntos_por_partido` | `q3_{temp}_{comp}_{equipo}` |
+| `futbol_q4_distribucion` | **Q4 — Distribución de resultados** | `(temporada, competicion, tipo_resultado)` | `temporada`, `competicion`, `tipo_resultado` | `partidos`, `total_temporada`, `porcentaje_temporada` | `q4_{temp}_{comp}_{tipo}` |
+| `futbol_q5_promedio_goles` | **Q5 — Promedio de goles** | `(temporada, competicion)` | `temporada`, `competicion` | `total_goles`, `partidos`, `promedio_goles_por_partido` | `q5_{temp}_{comp}` |
+| `futbol_q6_partidos_periodo` | **Q6 — Partidos por período** | `(periodo_mes, anio, temporada, competicion)` | `temporada`, `anio`, `periodo_mes`, `competicion` | `partidos`, `fecha_periodo` | `q6_{temp}_{comp}_{periodo}` |
+| `futbol_q7_ofensivo` | **Q7 — Rendimiento ofensivo** | `(equipo, temporada, competicion)` | `equipo`, `temporada`, `competicion` | `goles_a_favor`, `PJ`, `promedio_goles_equipo`, `posicion_temporada` | `q7_{temp}_{comp}_{equipo}` |
+| `futbol_q8_mas_goles` | **Q8 — Partidos con más goles** | Partido finalizado | `temporada`, `anio`, `equipo` (`[local, visita]`), `competicion` | `partido_resumen`, `equipo_local`, `equipo_visitante`, `goles_local`, `goles_visitante`, `total_goles`, `marcador`, `es_top20_global` | `q8_{temp}_{fecha}_{local}_vs_{visita}` |
 
 ---
 
 ## 📋 Requisitos Previos
 
-- [Docker Desktop](https://www.docker.com/) o Docker Engine con Docker Compose v2+ iniciado (se recomienda asignar al menos 4 GB de RAM para Elasticsearch + Kibana + Spark).
-- Python 3.10+ en el host con `requests` (`pip install requests`) para ejecutar [`run_scraper.py`](file:///c:/Users/andre/tarea-1-cache-distribuido/run_scraper.py) y [`validate_tarea3.py`](file:///c:/Users/andre/tarea-1-cache-distribuido/validate_tarea3.py).
-- Puertos locales libres: `27017` (MongoDB), `8001` (Scraper), `9200` (Elasticsearch) y `5601` (Kibana).
+- [Docker Desktop](https://www.docker.com/) o Docker Engine con Docker Compose v2+ iniciado (se recomienda al menos 4 GB de RAM disponible para los contenedores).
+- Python 3.10+ con `requests` (`pip install requests`) en caso de ejecutar los scripts auxiliares desde la máquina anfitriona (`run_scraper.py` y `validate_tarea3.py`).
+- Puertos locales disponibles: `27017` (MongoDB), `8001` (Scraper API), `9200` (Elasticsearch) y `5601` (Kibana).
 
 ---
 
-## 🚀 Despliegue y Ejecución Paso a Paso (Tarea 3)
+## 🚀 Instalación y Ejecución
 
-### Paso 1: Levantar Infraestructura Base (MongoDB, Scraper, Elasticsearch y Kibana)
+### 1. Levantar los Servicios Base (MongoDB, Scraper, Elasticsearch y Kibana)
 
 ```bash
 docker compose up -d --build mongodb scraper_service elasticsearch kibana
 ```
 
-Esperar a que todos los servicios queden en estado `healthy` / `running`:
+Verificar que los contenedores estén activos y saludables (`healthy` / `running`):
 ```bash
 docker compose ps
 ```
 
-### Paso 2: Cargar Datos en MongoDB (si el volumen está vacío)
+### 2. Poblar la Base de Datos en MongoDB
 
-Si es la primera ejecución en una máquina nueva (o tras limpiar volúmenes), poblar MongoDB con al menos 1.000 partidos válidos:
+Si el volumen de MongoDB está vacío en la primera ejecución, recolectar o generar los registros de partidos:
 
 ```bash
-# Modo garantizado con datos de respaldo realistas (1.200 partidos):
+# Carga rápida garantizada con dataset realista de respaldo (1.200 partidos):
 python run_scraper.py --seed
 
-# O modo scraping directo contra Soccerway:
+# O recolección directa mediante scraping web:
 python run_scraper.py
+
+# Alternativa sin Python local usando cURL:
+curl -X POST "http://localhost:8001/api/scrape_and_store?use_seed=true"
 ```
 
-### Paso 3: Ejecutar Spark (Limpieza RDD, 8 Consultas e Indexación en Elasticsearch)
+### 3. Procesar con Apache Spark e Indexar en Elasticsearch
 
 ```bash
 docker compose run --rm --build spark_processor
 ```
 
-Este comando ejecuta:
-1. Caso de prueba de referencia de Spark RDD.
-2. Lectura masiva desde MongoDB (`partidos`) y limpieza distribuida.
-3. Las 8 consultas analíticas globales y persistencia en `resultados_spark`.
-4. Preparación dimensional e indexación distribuida (`mapPartitions` + `_bulk`) hacia los 8 índices en Elasticsearch, imprimiendo tiempos y conteos de documentos creados/actualizados.
+Este proceso ejecuta el pipeline RDD de validación y limpieza, calcula las 8 consultas analíticas, persiste un respaldo en MongoDB (`resultados_spark`) e indexa de forma distribuida (`mapPartitions` + `_bulk`) los resultados en los 8 índices de Elasticsearch.
 
-### Paso 4: Aprovisionar Automáticamente Data Views y Dashboards en Kibana
+### 4. Aprovisionar Data Views y Dashboards en Kibana
 
 ```bash
 docker compose up --build kibana_setup
 ```
 
-Este servicio configura `courier:ignoreFilterIfFieldNotInIndex=true`, crea las 9 Data Views (`dv-futbol-all` y `dv-q1`..`dv-q8`), registra las visualizaciones Lens de las 8 consultas y construye **3 Dashboards interactivos**:
+Una vez finalizado, los dashboards interactivos quedan listos en el navegador:
 
-| Dashboard | Contenido | URL Directa |
+| Dashboard | Descripción | Enlace Local |
 |---|---|---|
-| **Dashboard General (Q1 a Q8)** | Vista consolidada con las 8 consultas y controles globales | http://localhost:5601/app/dashboards#/view/dash-general-tarea3 |
-| **Dashboard 1: Equipos (Q1, Q2, Q3, Q7)** | Estadísticas, goles, puntos, rendimiento y ranking ofensivo | http://localhost:5601/app/dashboards#/view/dash-equipos |
-| **Dashboard 2: Liga y Partidos (Q4, Q5, Q6, Q8)** | Distribución de resultados, promedio de goles, períodos y goleadas | http://localhost:5601/app/dashboards#/view/dash-liga-partidos |
+| **Vista General Consolidada (Q1 a Q8)** | Panorama completo con las 8 consultas y filtros globales | http://localhost:5601/app/dashboards#/view/dash-general-tarea3 |
+| **Rendimiento y Goles por Equipo (Q1, Q2, Q3, Q7)** | Estadísticas de partidos, diferencia de goles, puntos y ranking ofensivo | http://localhost:5601/app/dashboards#/view/dash-equipos |
+| **Liga, Promedios, Períodos y Goleadas (Q4, Q5, Q6, Q8)** | Distribución local/visita/empate, promedio de goles, serie mensual y top goleadas | http://localhost:5601/app/dashboards#/view/dash-liga-partidos |
 
-#### Cómo Probar los Filtros Interactivos en Kibana
-1. Abre cualquiera de los enlaces anteriores en tu navegador.
-2. En la barra superior de controles del Dashboard, selecciona una **Temporada** (ej. `2024`), un **Equipo** (ej. `Colo Colo`) o un **Período / Año** y haz clic en aplicar/actualizar.
-3. Verifica que todos los gráficos aplicables se actualizan automáticamente al subconjunto seleccionado (por ejemplo, en `dash-equipos` o `dash-general-tarea3`, Q1, Q2, Q3, Q7 y Q8 mostrarán únicamente los registros del equipo y temporada seleccionados).
+En la barra superior de cada dashboard se incluyen selectores desplegables (`Temporada`, `Equipo`, `Competición`, `Año`, `Período`) que filtran dinámicamente las visualizaciones.
 
-### Paso 5: Validar Consistencia Spark vs. Elasticsearch/Kibana e Idempotencia
+### 5. Verificación de Integridad y Consistencia
 
-Ejecuta el script de validación integral para verificar mappings, coincidencia exacta de las 8 consultas, consistencia bajo filtros e idempotencia ante una segunda indexación (`0` duplicados):
+El repositorio incluye un script automatizado que comprueba *mappings*, consistencia matemática exacta entre Spark y Elasticsearch/Kibana, ausencia de duplicados ante re-indexaciones y disponibilidad de objetos en Kibana:
 
 ```bash
-# Validación completa (incluye segunda ejecución en vivo de spark_processor):
-python validate_tarea3.py --test-reindex
-
-# O solo verificación de estado actual sin re-indexar:
+# Verificación rápida del estado actual:
 python validate_tarea3.py
+
+# Verificación completa incluyendo prueba de re-indexación idempotente:
+python validate_tarea3.py --test-reindex
 ```
 
 ---
 
-## 🎬 Guión Sugerido para el Video de Demostración (Tarea 3)
+## ⚙️ Módulos Opcionales
 
-La entrega de la Tarea 3 evalúa el funcionamiento completo del flujo y la consistencia visual. Estructura recomendada (6–8 minutos):
-
-1. **Arquitectura y Contenedores (`docker compose ps`)**: Mostrar MongoDB, Scraper, Elasticsearch y Kibana corriendo, explicando cómo se hereda el scraper y procesamiento Spark de la Tarea 2.
-2. **Ejecución de Spark + Indexación en Elasticsearch (`docker compose run --rm spark_processor`)**: Mostrar los logs de limpieza RDD, las 8 consultas analíticas y la tabla de indexación en Elasticsearch (destacando el `_id` determinista y la segunda corrida con `0` nuevos / `actualizados` sin duplicar datos).
-3. **Exploración de Dashboards en Kibana (`http://localhost:5601`)**:
-   - Recorrer **Dashboard 1 (Equipos)** y **Dashboard 2 (Liga y Partidos)** o el **Dashboard General**, señalando explícitamente cada una de las **8 consultas (Q1 a Q8)**.
-   - Aplicar filtros en vivo por **`temporada`** (ej. `2024`) y **`equipo`** (ej. `Colo Colo` o `Universidad de Chile`), mostrando cómo se recalculan los gráficos y tablas.
-4. **Validación de Consistencia (`python validate_tarea3.py`)**: Mostrar en terminal la tabla comparativa donde los totales de Spark en MongoDB coinciden exactamente con los resultados indexados en Elasticsearch/Kibana.
-
----
-
-## 🔄 Funcionalidad Heredada de Tareas Anteriores
-
-### Tarea 2 — Experimentos de Escalamiento (MongoDB y Spark)
-Para reproducir los experimentos de volumen ($N, N/2, N/4$) y paralelismo ($1, 2, 4$ particiones) de la Tarea 2 sin alterar la configuración base:
+### Benchmarks de Rendimiento (MongoDB y Escalamiento Spark)
+Para ejecutar las pruebas de rendimiento de lectura/escritura en MongoDB y escalamiento por volumen y particiones en Spark:
 ```bash
 docker compose run --rm -e RUN_EXPERIMENTS=true spark_processor
 ```
-El informe técnico en LaTeX de la Tarea 2 se encuentra en [`informe/informe_tarea2.tex`](file:///c:/Users/andre/tarea-1-cache-distribuido/informe/informe_tarea2.tex).
 
-### Tarea 1 — Plataforma de Caché Distribuido (Redis)
-Los servicios de la Tarea 1 (`redis`, `cache_service`, `metrics_service`, `traffic_generator`) se mantienen disponibles bajo el perfil `tarea1`:
+### Capa de Caché Distribuido con Redis
+El sistema cuenta además con un módulo opcional de API intermedia con caché Redis, políticas de remoción configurables, recolector de métricas y generador de tráfico sintético (distribuciones Uniforme y Zipf):
 ```bash
 docker compose --profile tarea1 up --build
 ```
@@ -163,11 +147,11 @@ docker compose --profile tarea1 up --build
 
 ## 🛠️ Solución de Problemas Frecuentes
 
-1. **Elasticsearch no inicia o se reinicia por falta de memoria:**
-   Asegúrate de tener Docker Desktop con suficiente memoria asignada en WSL2/Settings (mínimo 4 GB). El heap de Elasticsearch está ajustado a `-Xms512m -Xmx512m` para ejecutarse cómodamente en laptops.
-2. **Los gráficos en Kibana aparecen vacíos tras levantar los servicios:**
-   Verifica que ejecutaste `docker compose run --rm spark_processor` antes o después de `kibana_setup` y recarga el Dashboard en Kibana. Comprueba también que MongoDB tenga datos (`curl http://localhost:8001/api/stats`).
-3. **Reiniciar Elasticsearch y Kibana desde cero:**
+1. **Elasticsearch se detiene al iniciar por memoria insuficiente:**
+   Verifica que Docker Desktop tenga asignados al menos 4 GB de RAM. El heap de la JVM de Elasticsearch ya viene preconfigurado de forma liviana (`-Xms512m -Xmx512m`).
+2. **Paneles sin datos en Kibana:**
+   Asegúrate de haber ejecutado `spark_processor` después de cargar los partidos en MongoDB (`curl http://localhost:8001/api/stats`) y recarga la vista del dashboard.
+3. **Reiniciar todo el entorno y volúmenes desde cero:**
    ```bash
    docker compose down -v
    docker compose up -d --build mongodb scraper_service elasticsearch kibana
@@ -178,46 +162,43 @@ docker compose --profile tarea1 up --build
 
 ---
 
-## 📁 Estructura del Repositorio
+## 📁 Estructura del Proyecto
 
 ```text
 .
-├── docker-compose.yml              # Orquestación Docker (MongoDB, Scraper, Spark, ELK, Tarea 1)
-├── run_scraper.py                  # Orquestador de recolección hacia MongoDB
-├── validate_tarea3.py              # Script de validación (Mappings, Spark vs ES, 0 duplicados, Kibana)
+├── docker-compose.yml              # Orquestación de servicios Docker
+├── run_scraper.py                  # Cliente CLI para ingesta de partidos en MongoDB
+├── validate_tarea3.py              # Validación automatizada de índices, consistencia y dashboards
 ├── mongo_init/
-│   └── init.js                     # Índices iniciales en MongoDB
+│   └── init.js                     # Creación de colecciones e índices únicos en MongoDB
 ├── scraper_service/
 │   ├── Dockerfile
-│   ├── main.py                     # API FastAPI (/scrape_and_store, /stats, /partidos, /spark_results)
-│   ├── scraper.py                  # Scraper multi-temporada Soccerway
-│   ├── seed_data.py                # Generador determinista de respaldo
+│   ├── main.py                     # API FastAPI de extracción y consulta de datos
+│   ├── scraper.py                  # Extractor multi-temporada desde Soccerway
+│   ├── seed_data.py                # Generador determinista de datos de respaldo
 │   └── requirements.txt
 ├── spark_processor/
-│   ├── Dockerfile                  # PySpark 3.5 + OpenJDK 21
-│   ├── main.py                     # Pipeline RDD + indexación Elasticsearch + experimentos opcionales
-│   ├── cleaning.py                 # Limpieza, normalización y contribuciones RDD
-│   ├── queries.py                  # 8 consultas analíticas globales (Tarea 2)
-│   ├── es_queries.py               # Preparación dimensional de Q1..Q8 para Elasticsearch (Tarea 3)
-│   ├── es_indexer.py               # Mappings y escritura distribuida _bulk con _id determinista
-│   ├── experiments.py              # Experimentos de escalamiento (Tarea 2)
-│   ├── seed_data.py                # Respaldo independiente
+│   ├── Dockerfile                  # Contenedor PySpark 3.5 + OpenJDK 21
+│   ├── main.py                     # Orquestador del procesamiento distribuido e indexación
+│   ├── cleaning.py                 # Limpieza, normalización y modelado de contribuciones RDD
+│   ├── queries.py                  # Consultas analíticas agregadas sobre RDDs
+│   ├── es_queries.py               # Preparación dimensional de resultados para Elasticsearch
+│   ├── es_indexer.py               # Definición de mappings y carga distribuida vía _bulk
+│   ├── experiments.py              # Suite opcional de benchmarks de volumen y paralelismo
+│   ├── seed_data.py                # Respaldo auxiliar de datos
 │   └── requirements.txt
 ├── kibana_setup/
 │   ├── Dockerfile
-│   ├── setup_kibana.py             # Creación automática de Data Views, Visualizaciones Lens y Dashboards
+│   ├── setup_kibana.py             # Aprovisionamiento automático de Data Views y Dashboards
 │   └── requirements.txt
-├── informe/
-│   └── informe_tarea2.tex          # Informe técnico en LaTeX (Tarea 2)
-├── cache_service/                  # Caché distribuido (Tarea 1)
-├── metrics_service/                # Métricas (Tarea 1)
-├── traffic_generator/              # Generador de tráfico (Tarea 1)
-└── redis_config/                   # Configuración Redis (Tarea 1)
+├── cache_service/                  # Microservicio opcional de caché con Redis
+├── metrics_service/                # Microservicio de métricas de latencia y hit/miss
+├── traffic_generator/              # Generador de carga sintética (Uniforme / Zipf)
+└── redis_config/                   # Configuración de memoria y políticas de Redis
 ```
 
 ---
 
-## 👥 Autores y Repositorio
+## 👤 Autor
 
-- **Curso**: Sistemas Distribuidos 2026-1 — Universidad Diego Portales
-- **Rama Tarea 3**: `tarea-3`
+- **Andrés Labra**
