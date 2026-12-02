@@ -1,13 +1,14 @@
 """
-Procesador Distribuido con Apache Spark RDD - Tarea 2
+Procesador Distribuido con Apache Spark RDD - Tarea 2 y Tarea 3
 Ejecuta:
 1. Conexión y lectura masiva desde MongoDB (con medición de latencia)
 2. Limpieza y transformación distribuida mediante RDD
 3. Modelado de contribuciones estadísticas por equipo
 4. 8 Consultas analíticas distribuidas
 5. Persistencia de resultados en MongoDB (colección independiente)
-6. Experimentos de rendimiento (Volumen N, N/2, N/4 y Paralelismo 1, 2, 4 particiones)
-7. Caso de prueba de referencia para validación de exactitud
+6. Preparación dimensional e indexación distribuida hacia Elasticsearch (Tarea 3)
+7. Experimentos de rendimiento (opcional en Tarea 3 vía RUN_EXPERIMENTS=true)
+8. Caso de prueba de referencia para validación de exactitud
 """
 
 import os
@@ -23,6 +24,8 @@ from pyspark.sql import SparkSession
 
 from cleaning import ejecutar_limpieza, partido_a_contribuciones
 from queries import ejecutar_todas_las_consultas
+from es_queries import preparar_todas_para_elasticsearch
+from es_indexer import indexar_todas_las_consultas
 from experiments import (
     ejecutar_experimento_volumen,
     ejecutar_experimento_particiones,
@@ -37,6 +40,9 @@ logger = logging.getLogger("SparkProcessor")
 
 MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
 MONGO_DB = os.getenv("MONGO_DB", "futbol_chileno")
+ELASTICSEARCH_URL = os.getenv("ELASTICSEARCH_URL", "http://localhost:9200")
+INDEX_TO_ELASTICSEARCH = os.getenv("INDEX_TO_ELASTICSEARCH", "true").lower() == "true"
+RUN_EXPERIMENTS = os.getenv("RUN_EXPERIMENTS", "false").lower() == "true"
 
 
 def esperar_mongodb(uri: str, max_intentos: int = 15, delay: int = 2) -> MongoClient:
@@ -287,39 +293,62 @@ def main():
         }
         guardar_resultados_en_mongodb(client, MONGO_DB, payload_mongo)
 
-        # 8. Experimentos de Rendimiento
-        logger.info("\nIniciando Batería de Experimentos...")
-        partidos_limpios_list = rdd_finalizados.collect()
+        # 8. Preparación dimensional e indexación en Elasticsearch (Tarea 3)
+        if INDEX_TO_ELASTICSEARCH:
+            logger.info("\nPreparando salidas dimensionales e indexando en Elasticsearch...")
+            rdds_es = preparar_todas_para_elasticsearch(
+                rdd_finalizados,
+                rdd_contribuciones,
+                resultados_consultas,
+            )
+            resumen_es = indexar_todas_las_consultas(rdds_es, ELASTICSEARCH_URL)
+            resumen_es["fecha_indexacion"] = datetime.utcnow().isoformat()
 
-        # Benchmark MongoDB aislado
-        metricas_mongo_full = medir_rendimiento_mongodb(MONGO_URI, MONGO_DB, partidos_limpios_list, repeticiones=3)
+            with open("es_indexing_stats.json", "w", encoding="utf-8") as f:
+                json.dump(resumen_es, f, indent=2, ensure_ascii=False)
+            logger.info("✓ Métricas de indexación guardadas en 'es_indexing_stats.json'.")
 
-        # Experimento 1: Volumen (N, N/2, N/4)
-        exp1_volumen = ejecutar_experimento_volumen(sc, partidos_limpios_list, repeticiones=3)
+            client[MONGO_DB]["resultados_indexacion_es"].insert_one({**resumen_es})
+            logger.info("✓ Métricas de indexación persistidas en MongoDB colección 'resultados_indexacion_es'.")
+        else:
+            logger.info("Indexación en Elasticsearch desactivada (INDEX_TO_ELASTICSEARCH=false).")
 
-        # Experimento 2: Paralelismo (1, 2, 4 particiones)
-        exp2_particiones = ejecutar_experimento_particiones(sc, partidos_limpios_list, repeticiones=3)
+        # 9. Experimentos de Rendimiento (opcional, heredado de Tarea 2)
+        if RUN_EXPERIMENTS:
+            logger.info("\nIniciando Batería de Experimentos (Tarea 2)...")
+            partidos_limpios_list = rdd_finalizados.collect()
 
-        # Imprimir y consolidar
-        imprimir_resumen_tablas(exp1_volumen, exp2_particiones, metricas_mongo_full)
+            # Benchmark MongoDB aislado
+            metricas_mongo_full = medir_rendimiento_mongodb(MONGO_URI, MONGO_DB, partidos_limpios_list, repeticiones=3)
 
-        # Guardar archivo consolidado de experimentos para el informe
-        archivo_salida = "resultados_experimentos.json"
-        datos_experimento = {
-            "fecha": datetime.utcnow().isoformat(),
-            "partidos_validos_totales": len(partidos_limpios_list),
-            "metricas_mongodb": metricas_mongo_full,
-            "experimento_1_volumen": exp1_volumen,
-            "experimento_2_paralelismo": exp2_particiones,
-            "stats_limpieza": stats_limpieza
-        }
-        with open(archivo_salida, "w", encoding="utf-8") as f:
-            json.dump(datos_experimento, f, indent=2, ensure_ascii=False)
-        logger.info(f"✓ Resultados de experimentos guardados en '{archivo_salida}'.")
+            # Experimento 1: Volumen (N, N/2, N/4)
+            exp1_volumen = ejecutar_experimento_volumen(sc, partidos_limpios_list, repeticiones=3)
 
-        # Persistir también en MongoDB colección resultados_experimentos
-        client[MONGO_DB]["resultados_experimentos"].insert_one(datos_experimento)
-        logger.info("✓ Experimentos persistidos en MongoDB colección 'resultados_experimentos'.")
+            # Experimento 2: Paralelismo (1, 2, 4 particiones)
+            exp2_particiones = ejecutar_experimento_particiones(sc, partidos_limpios_list, repeticiones=3)
+
+            # Imprimir y consolidar
+            imprimir_resumen_tablas(exp1_volumen, exp2_particiones, metricas_mongo_full)
+
+            # Guardar archivo consolidado de experimentos para el informe
+            archivo_salida = "resultados_experimentos.json"
+            datos_experimento = {
+                "fecha": datetime.utcnow().isoformat(),
+                "partidos_validos_totales": len(partidos_limpios_list),
+                "metricas_mongodb": metricas_mongo_full,
+                "experimento_1_volumen": exp1_volumen,
+                "experimento_2_paralelismo": exp2_particiones,
+                "stats_limpieza": stats_limpieza
+            }
+            with open(archivo_salida, "w", encoding="utf-8") as f:
+                json.dump(datos_experimento, f, indent=2, ensure_ascii=False)
+            logger.info(f"✓ Resultados de experimentos guardados en '{archivo_salida}'.")
+
+            # Persistir también en MongoDB colección resultados_experimentos
+            client[MONGO_DB]["resultados_experimentos"].insert_one({**datos_experimento})
+            logger.info("✓ Experimentos persistidos en MongoDB colección 'resultados_experimentos'.")
+        else:
+            logger.info("Experimentos de escalamiento de Tarea 2 omitidos (RUN_EXPERIMENTS=false).")
 
     finally:
         sc.stop()
